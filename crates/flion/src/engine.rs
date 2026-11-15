@@ -63,6 +63,90 @@ pub struct FlutterEngineConfig<'a, C, P> {
 
 pub trait FlutterPlatform {
     fn get_keyboard_state(&self) -> BTreeMap<u64, u64>;
+
+    fn activate_system_cursor(&self, cursor: SystemMouseCursor);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemMouseCursor {
+    None,
+    Basic,
+    Click,
+    Forbidden,
+    Wait,
+    Progress,
+    ContextMenu,
+    Help,
+    Text,
+    VerticalText,
+    Cell,
+    Precise,
+    Move,
+    Grab,
+    Grabbing,
+    NoDrop,
+    Alias,
+    Copy,
+    AllScroll,
+    ResizeLeftRight,
+    ResizeUpDown,
+    ResizeUpLeftDownRight,
+    ResizeUpRightDownLeft,
+    ResizeUp,
+    ResizeDown,
+    ResizeLeft,
+    ResizeRight,
+    ResizeUpLeft,
+    ResizeUpRight,
+    ResizeDownLeft,
+    ResizeDownRight,
+    ResizeColumn,
+    ResizeRow,
+    ZoomIn,
+    ZoomOut,
+}
+
+impl SystemMouseCursor {
+    pub fn from_kind(kind: &str) -> Option<SystemMouseCursor> {
+        Some(match kind {
+            "none" => SystemMouseCursor::None,
+            "basic" => SystemMouseCursor::Basic,
+            "click" => SystemMouseCursor::Click,
+            "forbidden" => SystemMouseCursor::Forbidden,
+            "wait" => SystemMouseCursor::Wait,
+            "progress" => SystemMouseCursor::Progress,
+            "contextMenu" => SystemMouseCursor::ContextMenu,
+            "help" => SystemMouseCursor::Help,
+            "text" => SystemMouseCursor::Text,
+            "verticalText" => SystemMouseCursor::VerticalText,
+            "cell" => SystemMouseCursor::Cell,
+            "precise" => SystemMouseCursor::Precise,
+            "move" => SystemMouseCursor::Move,
+            "grab" => SystemMouseCursor::Grab,
+            "grabbing" => SystemMouseCursor::Grabbing,
+            "noDrop" => SystemMouseCursor::NoDrop,
+            "alias" => SystemMouseCursor::Alias,
+            "copy" => SystemMouseCursor::Copy,
+            "allScroll" => SystemMouseCursor::AllScroll,
+            "resizeLeftRight" => SystemMouseCursor::ResizeLeftRight,
+            "resizeUpDown" => SystemMouseCursor::ResizeUpDown,
+            "resizeUpLeftDownRight" => SystemMouseCursor::ResizeUpLeftDownRight,
+            "resizeUpRightDownLeft" => SystemMouseCursor::ResizeUpRightDownLeft,
+            "resizeUp" => SystemMouseCursor::ResizeUp,
+            "resizeDown" => SystemMouseCursor::ResizeDown,
+            "resizeLeft" => SystemMouseCursor::ResizeLeft,
+            "resizeRight" => SystemMouseCursor::ResizeRight,
+            "resizeUpLeft" => SystemMouseCursor::ResizeUpLeft,
+            "resizeUpRight" => SystemMouseCursor::ResizeUpRight,
+            "resizeDownLeft" => SystemMouseCursor::ResizeDownLeft,
+            "resizeDownRight" => SystemMouseCursor::ResizeDownRight,
+            "resizeColumn" => SystemMouseCursor::ResizeColumn,
+            "resizeRow" => SystemMouseCursor::ResizeRow,
+            "zoomIn" => SystemMouseCursor::ZoomIn,
+            "zoomOut" => SystemMouseCursor::ZoomOut,
+            _ => return None,
+        })
+    }
 }
 
 pub trait FlutterCompositor {
@@ -987,6 +1071,10 @@ unsafe extern "C" fn platform_message_callback(
             let platform = unsafe { (*state).platform.as_mut() };
             BinaryMessageHandler::handle(&mut KeyboardChannelHandler(platform), bytes, reply);
         }
+        "flutter/mousecursor" => {
+            let platform = unsafe { (*state).platform.as_ref() };
+            BinaryMessageHandler::handle(&mut MouseCursorChannelHandler(platform), bytes, reply);
+        }
         "flutter/textinput" => {
             let text_input = unsafe { &mut (*state).text_input };
             TextInputHandler(text_input).handle(bytes, reply);
@@ -1025,6 +1113,41 @@ impl StandardMethodHandler for KeyboardChannelHandler<'_> {
                 reply.success(&EncodableValue::Map(pressed));
             }
             _ => reply.not_implemented(),
+        }
+    }
+}
+
+struct MouseCursorChannelHandler<'a>(&'a dyn FlutterPlatform);
+
+impl StandardMethodHandler for MouseCursorChannelHandler<'_> {
+    fn handle(&mut self, method: &str, args: EncodableValue, reply: StandardMethodReply) {
+        match method {
+            "activateSystemCursor" => {
+                let kind = args
+                    .as_map()
+                    .and_then(|args| args.get(&EncodableValue::Str("kind")))
+                    .and_then(|kind| kind.as_string());
+
+                let Some(kind) = kind else {
+                    tracing::error!("activateSystemCursor: missing cursor kind");
+                    // TODO: Error reply
+                    reply.success(&EncodableValue::Null);
+                    return;
+                };
+
+                let cursor = SystemMouseCursor::from_kind(kind).unwrap_or_else(|| {
+                    tracing::warn!(kind, "unknown system cursor kind");
+                    SystemMouseCursor::Basic
+                });
+
+                self.0.activate_system_cursor(cursor);
+
+                reply.success(&EncodableValue::Null);
+            }
+            _ => {
+                tracing::warn!(method, "unimplemented");
+                reply.not_implemented();
+            }
         }
     }
 }

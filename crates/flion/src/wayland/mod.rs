@@ -16,11 +16,10 @@ use crate::egl::EglDisplay;
 use crate::engine::{FlutterEngine, FlutterEngineConfig};
 use crate::standard_method_channel::{self, StandardMethodHandler};
 use crate::task_queue::FlutterTaskQueue;
-use crate::text_input::{TextInputHandler, TextInputState};
 use crate::wayland::clipboard::{Clipboard, PlatformHandler};
 use crate::wayland::keyboard::KeyboardState;
 use crate::wayland::mouse::MouseState;
-use crate::wayland::mouse_cursor::{MouseCursor, MouseCursorHandler};
+use crate::wayland::mouse_cursor::MouseCursor;
 use crate::wayland::platform::WaylandPlatform;
 use crate::wayland::seat::Seat;
 use crate::wayland::state::{AppState, WindowCreator};
@@ -82,7 +81,7 @@ pub fn run_app() -> eyre::Result<()> {
         assets_path: &env::var("FLION_ASSETS_PATH").unwrap(),
         aot_library_path: aot_library_path.as_deref().and_then(|p| p.to_str()),
         compositor: opengl_compositor,
-        platform: WaylandPlatform::new(keyboard_state.pressed_keys()),
+        platform: WaylandPlatform::new(keyboard_state.pressed_keys(), mouse_cursor.clone()),
         platform_task_handler: Box::new(move |task| {
             let _ = task_sender.send(task);
         }),
@@ -91,10 +90,6 @@ pub fn run_app() -> eyre::Result<()> {
 
     engine
         .set_platform_message_handler("flutter/platform", PlatformHandler::new(clipboard.clone()));
-    engine.set_platform_message_handler(
-        "flutter/mousecursor",
-        MouseCursorHandler::new(mouse_cursor.clone()),
-    );
 
     let (create_view_sender, create_view_receiver) = calloop::channel::channel();
     let (add_view_result_sender, add_view_result_receiver) = calloop::channel::channel();
