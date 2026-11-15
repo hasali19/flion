@@ -1,8 +1,7 @@
 // WARNING: This file was mostly written by claude since writing keyboard code sucks :(
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem::ManuallyDrop;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,7 +9,6 @@ use std::time::Duration;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
 use eyre::{Context, OptionExt};
-use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use tracing::error;
 use wayland_client::WEnum;
@@ -18,7 +16,7 @@ use wayland_client::protocol::wl_keyboard;
 use xkbcommon::xkb;
 
 use crate::codec::EncodableValue;
-use crate::engine::{FlutterEngine, KeyEvent, KeyEventType};
+use crate::engine::{FlutterEngine, KeyEvent, KeyEventType, RawKeyEventData};
 use crate::standard_method_channel::{StandardMethodHandler, StandardMethodReply};
 use crate::text_input::{TextInputKeyEvent, TextInputState};
 use crate::wayland::keymap;
@@ -205,14 +203,18 @@ impl KeyboardState {
             _ => key_character(state, keycode),
         };
 
-        let raw_message = RawKeyMessage {
-            keymap: "linux",
-            toolkit: "gtk",
-            event_type: if pressed { "keydown" } else { "keyup" },
-            scan_code: keycode.raw(),
-            key_code: keysym.raw(),
-            modifiers: gdk_modifiers(state),
-            unicode_scalar_values: xkb::keysym_to_utf32(keysym),
+        let event = KeyEvent {
+            event_type,
+            synthesized: false,
+            character: character.clone(),
+            logical: Some(logical),
+            physical: Some(physical),
+            raw_event: Some(RawKeyEventData::LinuxGtk {
+                scan_code: keycode.raw(),
+                key_code: keysym.raw(),
+                modifiers: gdk_modifiers(state),
+                unicode_scalar_values: xkb::keysym_to_utf32(keysym),
+            }),
         };
 
         let text_input = self.text_input.clone();
@@ -220,28 +222,21 @@ impl KeyboardState {
         let text_input_event = TextInputKeyEvent {
             event_type,
             logical,
-            character: character.clone(),
+            character,
         };
 
-        send_key_event(
-            engine,
-            KeyEvent {
-                event_type,
-                synthesized: false,
-                character,
-                logical: Some(logical),
-                physical: Some(physical),
-            },
-            Some(raw_message),
-            move |handled| {
-                // If the raw key event was unhandled, pass it on to the text input plugin.
-                if !handled {
-                    text_input
-                        .borrow_mut()
-                        .handle_event(&messenger, &text_input_event);
-                }
-            },
-        );
+        let result = engine.send_key_event(&event, move |handled| {
+            // If the key event was unhandled, pass it on to the text input plugin.
+            if !handled {
+                text_input
+                    .borrow_mut()
+                    .handle_event(&messenger, &text_input_event);
+            }
+        });
+
+        if let Err(e) = result {
+            error!("Failed to send key event: {e:?}");
+        }
     }
 
     fn sync_locks(&mut self, engine: &FlutterEngine) {
@@ -262,18 +257,7 @@ impl KeyboardState {
             toggle_lock(&mut self.enabled_locks, logical);
 
             for event_type in [KeyEventType::Down, KeyEventType::Up] {
-                send_key_event(
-                    engine,
-                    KeyEvent {
-                        event_type,
-                        synthesized: true,
-                        character: None,
-                        logical: Some(logical),
-                        physical: Some(physical),
-                    },
-                    None,
-                    |_| {},
-                );
+                synthesize_key_event(engine, event_type, physical, logical);
             }
         }
     }
@@ -297,34 +281,12 @@ impl KeyboardState {
 
         self.pressed.borrow_mut().insert(physical, logical);
 
-        send_key_event(
-            engine,
-            KeyEvent {
-                event_type: KeyEventType::Down,
-                synthesized: true,
-                character: None,
-                logical: Some(logical),
-                physical: Some(physical),
-            },
-            None,
-            |_| {},
-        );
+        synthesize_key_event(engine, KeyEventType::Down, physical, logical);
     }
 
     fn release_all(&mut self, engine: &FlutterEngine) {
         for (physical, logical) in self.pressed.take() {
-            send_key_event(
-                engine,
-                KeyEvent {
-                    event_type: KeyEventType::Up,
-                    synthesized: true,
-                    character: None,
-                    logical: Some(logical),
-                    physical: Some(physical),
-                },
-                None,
-                |_| {},
-            );
+            synthesize_key_event(engine, KeyEventType::Up, physical, logical);
         }
     }
 
@@ -442,100 +404,24 @@ fn gdk_modifiers(state: &xkb::State) -> u32 {
         .fold(0, |acc, (_, mask)| acc | mask)
 }
 
-/// TODO: I eagerly await being able to remove this
-/// https://github.com/flutter/flutter/issues/136419
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RawKeyMessage {
-    keymap: &'static str,
-    toolkit: &'static str,
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    scan_code: u32,
-    key_code: u32,
-    modifiers: u32,
-    unicode_scalar_values: u32,
-}
-
-#[derive(Deserialize)]
-struct RawKeyResponse {
-    handled: bool,
-}
-
-fn send_key_event(
+/// Sends a synthesized key event, which only goes through the embedder API.
+fn synthesize_key_event(
     engine: &FlutterEngine,
-    event: KeyEvent,
-    raw_message: Option<RawKeyMessage>,
-    on_response: impl FnOnce(bool) + 'static,
+    event_type: KeyEventType,
+    physical: u64,
+    logical: u64,
 ) {
-    let responses = KeyResponses::new(on_response);
-
-    let response_handle = responses.handle();
-    if let Err(e) = engine.send_key_event(&event, move |handled| response_handle.respond(handled)) {
-        error!("{e:?}");
-    }
-
-    let Some(raw_message) = raw_message else {
-        return;
+    let event = KeyEvent {
+        event_type,
+        synthesized: true,
+        character: None,
+        logical: Some(logical),
+        physical: Some(physical),
+        raw_event: None,
     };
 
-    let message = match serde_json::to_vec(&raw_message) {
-        Ok(message) => message,
-        Err(e) => {
-            error!("failed to serialize key message: {e:?}");
-            return;
-        }
-    };
-
-    let response = responses.handle();
-    let result = engine.messenger().send_platform_message_with_reply(
-        c"flutter/keyevent",
-        &message,
-        move |reply| match serde_json::from_slice::<RawKeyResponse>(reply) {
-            Ok(reply) => response.respond(reply.handled),
-            Err(e) => error!("invalid response from flutter/keyevent: {e:?}"),
-        },
-    );
-
-    if let Err(e) = result {
-        error!("{e:?}");
-    }
-
-    // This annoying thing is necessary because we need a callback after both the embedder API and the
-    // keyevent channel have sent a response, to forward unhandled events to the text input plugin.
-    struct KeyResponses<F: FnOnce(bool)> {
-        handled: Cell<bool>,
-        on_unhandled: ManuallyDrop<F>,
-    }
-
-    impl<F: FnOnce(bool)> KeyResponses<F> {
-        fn new(on_unhandled: F) -> Rc<KeyResponses<F>> {
-            Rc::new(KeyResponses {
-                handled: Cell::new(false),
-                on_unhandled: ManuallyDrop::new(on_unhandled),
-            })
-        }
-
-        fn handle(self: &Rc<Self>) -> KeyResponseHandle<F> {
-            KeyResponseHandle(self.clone())
-        }
-    }
-
-    impl<F: FnOnce(bool)> Drop for KeyResponses<F> {
-        fn drop(&mut self) {
-            // SAFETY: on_unhandled is not used after this
-            unsafe { ManuallyDrop::take(&mut self.on_unhandled)(self.handled.get()) };
-        }
-    }
-
-    struct KeyResponseHandle<F: FnOnce(bool)>(Rc<KeyResponses<F>>);
-
-    impl<F: FnOnce(bool)> KeyResponseHandle<F> {
-        fn respond(self, handled: bool) {
-            if handled {
-                self.0.handled.set(true);
-            }
-        }
+    if let Err(e) = engine.send_key_event(&event, |_| {}) {
+        error!("Failed to send key event: {e:?}");
     }
 }
 

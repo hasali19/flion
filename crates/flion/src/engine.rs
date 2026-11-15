@@ -1,6 +1,9 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread::{self, ThreadId};
@@ -151,6 +154,57 @@ pub struct KeyEvent {
     pub character: Option<SmolStr>,
     pub logical: Option<u64>,
     pub physical: Option<u64>,
+    /// Platform-specific data for the legacy `flutter/keyevent` channel.
+    pub raw_event: Option<RawKeyEventData>,
+}
+
+/// TODO: Remove once the framework no longer requires this
+/// https://github.com/flutter/flutter/issues/136419
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(
+    tag = "keymap",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum RawKeyEventData {
+    LinuxGtk {
+        scan_code: u32,
+        key_code: u32,
+        modifiers: u32,
+        unicode_scalar_values: u32,
+    },
+    Windows {
+        character_code_point: u32,
+        key_code: u32,
+        scan_code: u32,
+        modifiers: u32,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct RawKeyMessage {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    toolkit: Option<&'static str>,
+    #[serde(flatten)]
+    data: RawKeyEventData,
+}
+
+impl RawKeyMessage {
+    fn new(event_type: KeyEventType, data: RawKeyEventData) -> RawKeyMessage {
+        RawKeyMessage {
+            event_type: match event_type {
+                KeyEventType::Up => "keyup",
+                KeyEventType::Down | KeyEventType::Repeat => "keydown",
+            },
+            toolkit: match data {
+                RawKeyEventData::LinuxGtk { .. } => Some("gtk"),
+                RawKeyEventData::Windows { .. } => None,
+            },
+            data,
+        }
+    }
 }
 
 struct FlutterEngineState {
@@ -401,6 +455,91 @@ impl FlutterEngine {
     }
 
     pub fn send_key_event<F>(&self, event: &KeyEvent, callback: F) -> eyre::Result<()>
+    where
+        F: FnOnce(bool) + 'static,
+    {
+        // This thing is necessary because we need the callback to be invoked after both the embedder API
+        // and the keyevent channel have sent a response.
+        struct KeyResponses<F: FnOnce(bool)> {
+            handled: Cell<bool>,
+            on_unhandled: ManuallyDrop<F>,
+        }
+
+        impl<F: FnOnce(bool)> KeyResponses<F> {
+            fn new(on_unhandled: F) -> Rc<KeyResponses<F>> {
+                Rc::new(KeyResponses {
+                    handled: Cell::new(false),
+                    on_unhandled: ManuallyDrop::new(on_unhandled),
+                })
+            }
+
+            fn handle(self: &Rc<Self>) -> KeyResponseHandle<F> {
+                KeyResponseHandle(self.clone())
+            }
+        }
+
+        impl<F: FnOnce(bool)> Drop for KeyResponses<F> {
+            fn drop(&mut self) {
+                // SAFETY: on_unhandled is not used after this
+                unsafe { ManuallyDrop::take(&mut self.on_unhandled)(self.handled.get()) };
+            }
+        }
+
+        struct KeyResponseHandle<F: FnOnce(bool)>(Rc<KeyResponses<F>>);
+
+        impl<F: FnOnce(bool)> KeyResponseHandle<F> {
+            fn respond(self, handled: bool) {
+                if handled {
+                    self.0.handled.set(true);
+                }
+            }
+        }
+
+        let responses = KeyResponses::new(callback);
+
+        let embedder_result = {
+            let responder = responses.handle();
+            self.send_embedder_key_event(event, move |handled| responder.respond(handled))
+        };
+
+        let channel_result = match event.raw_event {
+            Some(data) => {
+                let responder = responses.handle();
+                self.send_channel_key_event(event.event_type, data, move |handled| {
+                    responder.respond(handled)
+                })
+            }
+            None => Ok(()),
+        };
+
+        embedder_result.and(channel_result)
+    }
+
+    fn send_channel_key_event(
+        &self,
+        event_type: KeyEventType,
+        data: RawKeyEventData,
+        callback: impl FnOnce(bool) + 'static,
+    ) -> eyre::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            handled: bool,
+        }
+
+        let message = serde_json::to_vec(&RawKeyMessage::new(event_type, data))
+            .wrap_err("failed to serialize key event message")?;
+
+        self.messenger().send_platform_message_with_reply(
+            c"flutter/keyevent",
+            &message,
+            move |reply| match serde_json::from_slice::<Response>(reply) {
+                Ok(reply) => callback(reply.handled),
+                Err(e) => tracing::error!("invalid response from flutter/keyevent: {e:?}"),
+            },
+        )
+    }
+
+    fn send_embedder_key_event<F>(&self, event: &KeyEvent, callback: F) -> eyre::Result<()>
     where
         F: FnOnce(bool) + 'static,
     {
