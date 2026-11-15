@@ -15,9 +15,7 @@ use wayland_client::WEnum;
 use wayland_client::protocol::wl_keyboard;
 use xkbcommon::xkb;
 
-use crate::codec::EncodableValue;
 use crate::engine::{FlutterEngine, KeyEvent, KeyEventType, RawKeyEventData};
-use crate::standard_method_channel::{StandardMethodHandler, StandardMethodReply};
 use crate::text_input::{TextInputKeyEvent, TextInputState};
 use crate::wayland::keymap;
 use crate::wayland::state::AppState;
@@ -71,11 +69,9 @@ impl KeyboardState {
         }
     }
 
-    /// Handler for the legacy `flutter/keyboard` channel.
-    pub fn channel_handler(&self) -> KeyboardChannelHandler {
-        KeyboardChannelHandler {
-            pressed: self.pressed.clone(),
-        }
+    /// The currently pressed keys, as a map from physical to logical key.
+    pub fn pressed_keys(&self) -> Rc<RefCell<BTreeMap<u64, u64>>> {
+        self.pressed.clone()
     }
 
     pub fn handle_event(
@@ -422,32 +418,5 @@ fn synthesize_key_event(
 
     if let Err(e) = engine.send_key_event(&event, |_| {}) {
         error!("Failed to send key event: {e:?}");
-    }
-}
-
-pub struct KeyboardChannelHandler {
-    pressed: Rc<RefCell<BTreeMap<u64, u64>>>,
-}
-
-impl StandardMethodHandler for KeyboardChannelHandler {
-    fn handle(&self, method: &str, _args: EncodableValue, reply: StandardMethodReply) {
-        match method {
-            "getKeyboardState" => {
-                let pressed = self
-                    .pressed
-                    .borrow()
-                    .iter()
-                    .map(|(&physical, &logical)| {
-                        (
-                            EncodableValue::I64(physical as i64),
-                            EncodableValue::I64(logical as i64),
-                        )
-                    })
-                    .collect();
-
-                reply.success(&EncodableValue::Map(pressed));
-            }
-            _ => reply.not_implemented(),
-        }
     }
 }

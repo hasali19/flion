@@ -46,14 +46,22 @@ use parking_lot::Mutex;
 use smol_str::SmolStr;
 use tracing::debug;
 
+use crate::codec::EncodableValue;
+use crate::standard_method_channel::{StandardMethodHandler, StandardMethodReply};
+
 const FLUTTER_ENGINE_VERSION: usize = flutter_embedder::FLUTTER_ENGINE_VERSION as usize;
 
-pub struct FlutterEngineConfig<'a, C> {
+pub struct FlutterEngineConfig<'a, C, P> {
     pub assets_path: &'a str,
     pub aot_library_path: Option<&'a str>,
     pub compositor: C,
+    pub platform: P,
     pub platform_task_handler: Box<dyn Fn(FlutterTask) + Send + Sync>,
     pub platform_message_handlers: Vec<(&'a str, Box<dyn BinaryMessageHandler + 'static>)>,
+}
+
+pub trait FlutterPlatform {
+    fn get_keyboard_state(&self) -> BTreeMap<u64, u64>;
 }
 
 pub trait FlutterCompositor {
@@ -211,6 +219,7 @@ struct FlutterEngineState {
     handle: flutter_embedder::FlutterEngine,
     is_running: Arc<Mutex<bool>>,
     compositor: Box<dyn FlutterOpenGLCompositor>,
+    platform: Box<dyn FlutterPlatform>,
     platform_message_handlers: Mutex<BTreeMap<String, Box<dyn BinaryMessageHandler + 'static>>>,
     aot_data: FlutterEngineAOTData,
 }
@@ -220,9 +229,11 @@ pub struct FlutterEngine {
 }
 
 impl FlutterEngine {
-    pub fn new<C: FlutterCompositor + FlutterOpenGLCompositor>(
-        config: FlutterEngineConfig<'_, C>,
-    ) -> eyre::Result<FlutterEngine> {
+    pub fn run<C, P>(config: FlutterEngineConfig<'_, C, P>) -> eyre::Result<FlutterEngine>
+    where
+        C: FlutterCompositor + FlutterOpenGLCompositor,
+        P: FlutterPlatform + 'static,
+    {
         let platform_runner = Arc::new(FlutterTaskRunner::new(move |task| {
             (config.platform_task_handler)(task)
         }));
@@ -261,6 +272,7 @@ impl FlutterEngine {
             handle: ptr::null_mut(),
             is_running: Arc::new(Mutex::new(false)),
             compositor,
+            platform: Box::new(config.platform),
             platform_message_handlers: Mutex::new(platform_message_handlers),
             aot_data,
         }));
@@ -304,7 +316,7 @@ impl FlutterEngine {
             );
 
             if result != FlutterEngineResult_kSuccess || engine_ptr.is_null() {
-                panic!("could not run the flutter engine");
+                bail!("Failed to initialize flutter engine");
             }
 
             engine_ptr
@@ -313,7 +325,11 @@ impl FlutterEngine {
         unsafe {
             *(*engine_state).is_running.lock() = true;
             (*engine_state).handle = engine;
-            FlutterEngineRunInitialized(engine);
+
+            if FlutterEngineRunInitialized(engine) != FlutterEngineResult_kSuccess {
+                *(*engine_state).is_running.lock() = false;
+                bail!("Failed to run flutter engine");
+            }
         }
 
         Ok(FlutterEngine {
@@ -927,6 +943,9 @@ unsafe extern "C" fn platform_message_callback(
     message: *const FlutterPlatformMessage,
     user_data: *mut c_void,
 ) {
+    // TODO: Avoid forming a reference to the entire FlutterEngineState. Parts of this struct are
+    // accessed from various callbacks/threads, some of which may require forming &mut references to
+    // some fields. In that scenario &FlutterEngineState may be UB.
     let engine = unsafe { user_data.cast::<FlutterEngineState>().as_ref().unwrap() };
     let message = unsafe { message.as_ref().unwrap() };
 
@@ -943,13 +962,6 @@ unsafe extern "C" fn platform_message_callback(
         return;
     };
 
-    let handlers = engine.platform_message_handlers.lock();
-    let Some(handler) = handlers.get(channel) else {
-        tracing::warn!(channel, "unimplemented");
-        reply.not_implemented();
-        return;
-    };
-
     if message.message.is_null() {
         tracing::error!(channel, "message is null");
         reply.not_implemented();
@@ -958,7 +970,50 @@ unsafe extern "C" fn platform_message_callback(
 
     let bytes = unsafe { std::slice::from_raw_parts(message.message, message.message_size) };
 
-    handler.handle(bytes, reply);
+    match channel {
+        "flutter/keyboard" => {
+            BinaryMessageHandler::handle(
+                &KeyboardChannelHandler(engine.platform.as_ref()),
+                bytes,
+                reply,
+            );
+        }
+        _ => {
+            let handlers = engine.platform_message_handlers.lock();
+            let Some(handler) = handlers.get(channel) else {
+                tracing::warn!(channel, "unimplemented");
+                reply.not_implemented();
+                return;
+            };
+
+            handler.handle(bytes, reply);
+        }
+    }
+}
+
+struct KeyboardChannelHandler<'a>(&'a dyn FlutterPlatform);
+
+impl StandardMethodHandler for KeyboardChannelHandler<'_> {
+    fn handle(&self, method: &str, _args: EncodableValue, reply: StandardMethodReply) {
+        match method {
+            "getKeyboardState" => {
+                let pressed = self
+                    .0
+                    .get_keyboard_state()
+                    .into_iter()
+                    .map(|(physical, logical)| {
+                        (
+                            EncodableValue::I64(physical as i64),
+                            EncodableValue::I64(logical as i64),
+                        )
+                    })
+                    .collect();
+
+                reply.success(&EncodableValue::Map(pressed));
+            }
+            _ => reply.not_implemented(),
+        }
+    }
 }
 
 extern "C" fn log_message(tag: *const c_char, message: *const c_char, _: *mut c_void) {

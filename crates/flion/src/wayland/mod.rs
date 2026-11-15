@@ -21,6 +21,7 @@ use crate::wayland::clipboard::{Clipboard, PlatformHandler};
 use crate::wayland::keyboard::KeyboardState;
 use crate::wayland::mouse::MouseState;
 use crate::wayland::mouse_cursor::{MouseCursor, MouseCursorHandler};
+use crate::wayland::platform::WaylandPlatform;
 use crate::wayland::seat::Seat;
 use crate::wayland::state::{AppState, WindowCreator};
 use crate::wayland::touch::TouchState;
@@ -78,17 +79,17 @@ pub fn run_app() -> eyre::Result<()> {
     let egl = EglDisplay::for_wayland_connection(&conn)?;
     let opengl_compositor = OpenGLCompositor::new(egl.clone(), view_surfaces.clone())?;
 
-    let engine = FlutterEngine::new(FlutterEngineConfig {
+    let engine = FlutterEngine::run(FlutterEngineConfig {
         assets_path: &env::var("FLION_ASSETS_PATH").unwrap(),
         aot_library_path: aot_library_path.as_deref().and_then(|p| p.to_str()),
         compositor: opengl_compositor,
+        platform: WaylandPlatform::new(keyboard_state.pressed_keys()),
         platform_task_handler: Box::new(move |task| {
             let _ = task_sender.send(task);
         }),
         platform_message_handlers: vec![],
     })?;
 
-    engine.set_platform_message_handler("flutter/keyboard", keyboard_state.channel_handler());
     engine.set_platform_message_handler("flutter/textinput", TextInputHandler::new(text_input));
     engine
         .set_platform_message_handler("flutter/platform", PlatformHandler::new(clipboard.clone()));
