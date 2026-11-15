@@ -1,21 +1,14 @@
-use std::cell::RefCell;
 use std::ops::Range;
-use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use smol_str::SmolStr;
 
-use crate::engine::{BinaryMessageHandler, BinaryMessageReply, BinaryMessenger, KeyEventType};
+use crate::engine::{
+    BinaryMessageHandler, BinaryMessageReply, BinaryMessenger, KeyEvent, KeyEventType,
+};
 
 const LOGICAL_ENTER: u64 = 0x0010000000d;
 const LOGICAL_NUMPAD_ENTER: u64 = 0x0020000020d;
-
-pub struct TextInputKeyEvent {
-    pub event_type: KeyEventType,
-    pub logical: u64,
-    pub character: Option<SmolStr>,
-}
 
 #[derive(Default)]
 pub struct TextInputState {
@@ -82,7 +75,7 @@ impl Default for TextEditingValue {
 }
 
 impl TextInputState {
-    pub fn handle_event(&mut self, messenger: &BinaryMessenger, event: &TextInputKeyEvent) {
+    pub fn handle_key_event(&mut self, messenger: &BinaryMessenger, event: &KeyEvent) {
         let Some(client) = &mut self.client else {
             return;
         };
@@ -91,7 +84,7 @@ impl TextInputState {
             return;
         }
 
-        if event.logical == LOGICAL_ENTER || event.logical == LOGICAL_NUMPAD_ENTER {
+        if matches!(event.logical, Some(LOGICAL_ENTER | LOGICAL_NUMPAD_ENTER)) {
             if client.config.input_type.name == "TextInputType.multiline"
                 && client.config.input_action == "TextInputAction.newline"
             {
@@ -233,18 +226,10 @@ impl From<serde_json::Error> for MethodError {
 }
 
 /// Handler for the `flutter/textinput` channel, which uses the JSON method codec.
-pub struct TextInputHandler {
-    state: Rc<RefCell<TextInputState>>,
-}
+pub struct TextInputHandler<'a>(pub &'a mut TextInputState);
 
-impl TextInputHandler {
-    pub fn new(state: Rc<RefCell<TextInputState>>) -> TextInputHandler {
-        TextInputHandler { state }
-    }
-}
-
-impl BinaryMessageHandler for TextInputHandler {
-    fn handle(&self, message: &[u8], reply: BinaryMessageReply) {
+impl BinaryMessageHandler for TextInputHandler<'_> {
+    fn handle(&mut self, message: &[u8], reply: BinaryMessageReply) {
         #[derive(Deserialize)]
         struct MethodCall {
             method: String,
@@ -261,10 +246,7 @@ impl BinaryMessageHandler for TextInputHandler {
             }
         };
 
-        let result = self
-            .state
-            .borrow_mut()
-            .handle_method_call(&call.method, call.args);
+        let result = self.0.handle_method_call(&call.method, call.args);
 
         match result {
             // A successful JSON method codec reply is the result wrapped in an array.

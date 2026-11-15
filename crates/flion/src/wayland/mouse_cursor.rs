@@ -95,7 +95,7 @@ impl MouseCursorHandler {
 }
 
 impl StandardMethodHandler for MouseCursorHandler {
-    fn handle(&self, method: &str, args: EncodableValue, reply: StandardMethodReply) {
+    fn handle(&mut self, method: &str, args: EncodableValue, reply: StandardMethodReply) {
         match method {
             "activateSystemCursor" => {
                 let kind = args

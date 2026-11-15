@@ -48,6 +48,7 @@ use tracing::debug;
 
 use crate::codec::EncodableValue;
 use crate::standard_method_channel::{StandardMethodHandler, StandardMethodReply};
+use crate::text_input::{TextInputHandler, TextInputState};
 
 const FLUTTER_ENGINE_VERSION: usize = flutter_embedder::FLUTTER_ENGINE_VERSION as usize;
 
@@ -219,9 +220,11 @@ struct FlutterEngineState {
     handle: flutter_embedder::FlutterEngine,
     is_running: Arc<Mutex<bool>>,
     compositor: Box<dyn FlutterOpenGLCompositor>,
-    platform: Box<dyn FlutterPlatform>,
     platform_message_handlers: Mutex<BTreeMap<String, Box<dyn BinaryMessageHandler + 'static>>>,
     aot_data: FlutterEngineAOTData,
+    // These must only be accessed from the platform thread
+    platform: Box<dyn FlutterPlatform>,
+    text_input: TextInputState,
 }
 
 pub struct FlutterEngine {
@@ -273,6 +276,7 @@ impl FlutterEngine {
             is_running: Arc::new(Mutex::new(false)),
             compositor,
             platform: Box::new(config.platform),
+            text_input: TextInputState::default(),
             platform_message_handlers: Mutex::new(platform_message_handlers),
             aot_data,
         }));
@@ -470,10 +474,7 @@ impl FlutterEngine {
         Ok(())
     }
 
-    pub fn send_key_event<F>(&self, event: &KeyEvent, callback: F) -> eyre::Result<()>
-    where
-        F: FnOnce(bool) + 'static,
-    {
+    pub fn send_key_event(&self, event: &KeyEvent) -> eyre::Result<()> {
         // This thing is necessary because we need the callback to be invoked after both the embedder API
         // and the keyevent channel have sent a response.
         struct KeyResponses<F: FnOnce(bool)> {
@@ -510,6 +511,20 @@ impl FlutterEngine {
                 }
             }
         }
+
+        let callback = {
+            let text_input = unsafe { &raw mut (*self.inner).text_input };
+            let messenger = self.messenger();
+            let event = event.clone();
+            move |handled: bool| {
+                if !handled && !event.synthesized {
+                    // SAFETY: text_input is only accessed on the platform thread, no other reference
+                    // to it is live during this call, and the engine state outlives every key event
+                    // callback (it is freed only after `FlutterEngineShutdown`).
+                    unsafe { (*text_input).handle_key_event(&messenger, &event) };
+                }
+            }
+        };
 
         let responses = KeyResponses::new(callback);
 
@@ -878,7 +893,7 @@ impl BinaryMessenger {
 }
 
 pub trait BinaryMessageHandler {
-    fn handle(&self, message: &[u8], reply: BinaryMessageReply);
+    fn handle(&mut self, message: &[u8], reply: BinaryMessageReply);
 }
 
 pub struct BinaryMessageReply {
@@ -943,15 +958,12 @@ unsafe extern "C" fn platform_message_callback(
     message: *const FlutterPlatformMessage,
     user_data: *mut c_void,
 ) {
-    // TODO: Avoid forming a reference to the entire FlutterEngineState. Parts of this struct are
-    // accessed from various callbacks/threads, some of which may require forming &mut references to
-    // some fields. In that scenario &FlutterEngineState may be UB.
-    let engine = unsafe { user_data.cast::<FlutterEngineState>().as_ref().unwrap() };
+    let state = user_data.cast::<FlutterEngineState>();
     let message = unsafe { message.as_ref().unwrap() };
 
     let reply = BinaryMessageReply::new(
-        engine.handle,
-        engine.is_running.clone(),
+        unsafe { (*state).handle },
+        unsafe { (*state).is_running.clone() },
         message.response_handle,
     );
 
@@ -972,15 +984,16 @@ unsafe extern "C" fn platform_message_callback(
 
     match channel {
         "flutter/keyboard" => {
-            BinaryMessageHandler::handle(
-                &KeyboardChannelHandler(engine.platform.as_ref()),
-                bytes,
-                reply,
-            );
+            let platform = unsafe { (*state).platform.as_mut() };
+            BinaryMessageHandler::handle(&mut KeyboardChannelHandler(platform), bytes, reply);
+        }
+        "flutter/textinput" => {
+            let text_input = unsafe { &mut (*state).text_input };
+            TextInputHandler(text_input).handle(bytes, reply);
         }
         _ => {
-            let handlers = engine.platform_message_handlers.lock();
-            let Some(handler) = handlers.get(channel) else {
+            let mut handlers = unsafe { (*state).platform_message_handlers.lock() };
+            let Some(handler) = handlers.get_mut(channel) else {
                 tracing::warn!(channel, "unimplemented");
                 reply.not_implemented();
                 return;
@@ -994,7 +1007,7 @@ unsafe extern "C" fn platform_message_callback(
 struct KeyboardChannelHandler<'a>(&'a dyn FlutterPlatform);
 
 impl StandardMethodHandler for KeyboardChannelHandler<'_> {
-    fn handle(&self, method: &str, _args: EncodableValue, reply: StandardMethodReply) {
+    fn handle(&mut self, method: &str, _args: EncodableValue, reply: StandardMethodReply) {
         match method {
             "getKeyboardState" => {
                 let pressed = self

@@ -269,7 +269,7 @@ impl PlatformHandler {
 }
 
 impl BinaryMessageHandler for PlatformHandler {
-    fn handle(&self, message: &[u8], reply: BinaryMessageReply) {
+    fn handle(&mut self, message: &[u8], reply: BinaryMessageReply) {
         #[derive(Deserialize)]
         struct MethodCall {
             method: String,

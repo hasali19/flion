@@ -4,11 +4,11 @@ use crate::codec::{self, EncodableValue};
 use crate::engine::{BinaryMessageHandler, BinaryMessageReply};
 
 pub trait StandardMethodHandler {
-    fn handle(&self, method: &str, args: EncodableValue, reply: StandardMethodReply);
+    fn handle(&mut self, method: &str, args: EncodableValue, reply: StandardMethodReply);
 }
 
 impl<T: StandardMethodHandler> BinaryMessageHandler for T {
-    fn handle(&self, message: &[u8], reply: BinaryMessageReply) {
+    fn handle(&mut self, message: &[u8], reply: BinaryMessageReply) {
         let reply = StandardMethodReply(reply);
 
         let mut cursor = Cursor::new(message);

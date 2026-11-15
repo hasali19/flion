@@ -62,8 +62,7 @@ pub fn run_app() -> eyre::Result<()> {
 
     let mouse_state = MouseState::default();
     let touch_state = TouchState::default();
-    let text_input = Rc::new(RefCell::new(TextInputState::default()));
-    let keyboard_state = KeyboardState::new(text_input.clone());
+    let keyboard_state = KeyboardState::new();
 
     let seat = globals.bind(&qh, 5..=11, ())?;
     let clipboard = Rc::new(RefCell::new(Clipboard::bind(
@@ -90,7 +89,6 @@ pub fn run_app() -> eyre::Result<()> {
         platform_message_handlers: vec![],
     })?;
 
-    engine.set_platform_message_handler("flutter/textinput", TextInputHandler::new(text_input));
     engine
         .set_platform_message_handler("flutter/platform", PlatformHandler::new(clipboard.clone()));
     engine.set_platform_message_handler(
@@ -192,7 +190,7 @@ struct ViewsHandler {
 
 impl StandardMethodHandler for ViewsHandler {
     fn handle(
-        &self,
+        &mut self,
         method: &str,
         _args: codec::EncodableValue,
         reply: standard_method_channel::StandardMethodReply,

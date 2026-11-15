@@ -16,7 +16,6 @@ use wayland_client::protocol::wl_keyboard;
 use xkbcommon::xkb;
 
 use crate::engine::{FlutterEngine, KeyEvent, KeyEventType, RawKeyEventData};
-use crate::text_input::{TextInputKeyEvent, TextInputState};
 use crate::wayland::keymap;
 use crate::wayland::state::AppState;
 
@@ -52,11 +51,10 @@ pub struct KeyboardState {
     repeat_delay: Duration,
     /// Tracks the current pressed key and an event loop timer registration for repeats.
     active_repeat: Option<(xkb::Keycode, RegistrationToken)>,
-    text_input: Rc<RefCell<TextInputState>>,
 }
 
 impl KeyboardState {
-    pub fn new(text_input: Rc<RefCell<TextInputState>>) -> KeyboardState {
+    pub fn new() -> KeyboardState {
         KeyboardState {
             context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             state: None,
@@ -65,7 +63,6 @@ impl KeyboardState {
             repeat_rate: 25,
             repeat_delay: Duration::from_millis(600),
             active_repeat: None,
-            text_input,
         }
     }
 
@@ -202,7 +199,7 @@ impl KeyboardState {
         let event = KeyEvent {
             event_type,
             synthesized: false,
-            character: character.clone(),
+            character,
             logical: Some(logical),
             physical: Some(physical),
             raw_event: Some(RawKeyEventData::LinuxGtk {
@@ -213,24 +210,7 @@ impl KeyboardState {
             }),
         };
 
-        let text_input = self.text_input.clone();
-        let messenger = engine.messenger();
-        let text_input_event = TextInputKeyEvent {
-            event_type,
-            logical,
-            character,
-        };
-
-        let result = engine.send_key_event(&event, move |handled| {
-            // If the key event was unhandled, pass it on to the text input plugin.
-            if !handled {
-                text_input
-                    .borrow_mut()
-                    .handle_event(&messenger, &text_input_event);
-            }
-        });
-
-        if let Err(e) = result {
+        if let Err(e) = engine.send_key_event(&event) {
             error!("Failed to send key event: {e:?}");
         }
     }
@@ -416,7 +396,7 @@ fn synthesize_key_event(
         raw_event: None,
     };
 
-    if let Err(e) = engine.send_key_event(&event, |_| {}) {
+    if let Err(e) = engine.send_key_event(&event) {
         error!("Failed to send key event: {e:?}");
     }
 }
