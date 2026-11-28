@@ -25,15 +25,15 @@ use crate::wayland::seat::Seat;
 use crate::wayland::state::{AppState, WindowCreator};
 use crate::wayland::touch::TouchState;
 
-pub mod clipboard;
-pub mod keyboard;
-pub mod keymap;
-pub mod mouse;
-pub mod mouse_cursor;
-pub mod platform;
-pub mod seat;
-pub mod state;
-pub mod touch;
+mod clipboard;
+mod keyboard;
+mod keymap;
+mod mouse;
+mod mouse_cursor;
+mod platform;
+mod seat;
+mod state;
+mod touch;
 
 pub fn run_app() -> eyre::Result<()> {
     let conn = Connection::connect_to_env()?;

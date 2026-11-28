@@ -1,12 +1,11 @@
-mod compositor;
-mod egl;
-mod engine;
-mod standard_method_channel;
-mod task_queue;
-mod text_input;
-mod wayland;
-
 pub mod codec;
+pub mod compositor;
+pub mod egl;
+pub mod engine;
+pub mod standard_method_channel;
+pub mod task_queue;
+pub mod text_input;
+pub mod wayland;
 
 use std::marker::PhantomData;
 
